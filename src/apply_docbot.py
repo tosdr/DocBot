@@ -1,26 +1,27 @@
+import logging
+import os
+import pickle
+import re
+import tempfile
+import time
 from argparse import ArgumentParser
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from io import BytesIO
-import logging
-import os
 from pathlib import Path
-import pickle
-import re
-import tempfile
-import time
 
 import boto3
-from botocore.client import Config as BotoConfig
 import pandas as pd
-from peft import PeftModel
 import spacy
 import torch
+from botocore.client import Config as BotoConfig
+from peft import PeftModel
 from tqdm import tqdm
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-from src import aws_auth, inference, phoenix, utils, apply_local, make_classification_datasets
+from sent_spans import AVOID_CASE_IDS
+from src import apply_local, aws_auth, inference, make_classification_datasets, phoenix, utils
 from src.inference import MODEL_VERSION
 
 """
@@ -49,6 +50,8 @@ ADAPTER_WEIGHTS_FILENAMES = ["adapter_model.safetensors", "adapter_model.bin"]
 
 # Batch size for flushing docbot records to API
 DOCBOT_RECORD_BATCH_SIZE = 50
+# DocStore.service_ids() saves the doc cache to disk after every this many fetched docs
+DOC_CACHE_SAVE_EVERY = 50
 
 LOG_DIR = here / "../logs"
 
@@ -106,6 +109,23 @@ class DocStore:
         if not self.local_data:
             pickle.dump(self.docs, open(self.cache_loc, "wb"))
         logger.debug(f"Prefetched and cached {len(to_fetch)} docs")
+
+    def service_ids(self, doc_ids) -> dict[int, int]:
+        """Service id by doc id, leaving out docs that no longer exist"""
+        if self.local_data:
+            # Cheaper than fetch_doc, which also splits sentences
+            local_service = self.local_docs.service_id
+            return {doc_id: int(local_service[doc_id]) for doc_id in doc_ids if doc_id in local_service.index}
+        # pyapi's point schema has no service_id, so fetch the docs. They're in the doc list, which run_case fetches
+        # anyway: pyapi lists every non-deleted doc, and get_doc returns None for deleted ones. Save the cache as it
+        # fills, like run_case's small batches do: on a cold cache (e.g. a new container) the first case fetches over
+        # a thousand docs here, which a crash (e.g. an API DNS failure) would otherwise lose
+        to_fetch = [doc_id for doc_id in doc_ids if doc_id not in self.docs]
+        for i in tqdm(
+            range(0, len(to_fetch), DOC_CACHE_SAVE_EVERY), desc="Fetching docs with points", disable=not to_fetch
+        ):
+            self.fetch_batch(to_fetch[i : i + DOC_CACHE_SAVE_EVERY])
+        return {doc_id: int(self.docs[doc_id]["service_id"]) for doc_id in doc_ids if self.docs[doc_id] is not None}
 
     def fetch_doc(self, doc_id):
         if self.local_data:
@@ -220,6 +240,19 @@ def run_case(
     else:
         assert dont_post, "Are you sure existing points should be ignored?"
 
+    # Services with an approved or pending point for the case on some doc. Their other docs are skipped below: curators
+    # have mostly kept one point per case per service and decline valid points on a service's other docs, so suggesting
+    # them wastes curation effort. Points this run submits are added as it goes, so a service gets at most one.
+    # TODO: if we decide a case's evidence should be annotated on every doc of a service it applies to, delete
+    #  `case_services` and its uses below. Skipped docs aren't marked visited, so the next run scores them. Also undo
+    #  the matching dataset exclusions (make_classification_datasets.case_service_doc_ids), which treat these docs as
+    #  unlabeled for the case, then rebuild the datasets, retrain and recompute thresholds.
+    case_services: set[int] = set()
+    if not skip_point_check:
+        claimed = points[points.status.isin(["approved", "pending"]) & points.document_id.notna()]
+        case_services = set(doc_store.service_ids(set(claimed.document_id)).values())
+        logger.info(f"{len(case_services)} services already have the case approved or pending")
+
     # Model loading
     prefilter_kwargs = inference.load_prefilter_kwargs(case_id)
     # Base model must be loaded fresh each case because merge_and_unload() permanently modifies weights
@@ -320,6 +353,12 @@ def run_case(
                         result_counts["skip_points"] += 1
                         continue
 
+                    # This doc has no approved or pending point of its own, so another of its service's docs has one.
+                    # Don't mark visited, for the same reason as above (and see the TODO on case_services)
+                    if int(doc["service_id"]) in case_services:
+                        result_counts["skip_sibling"] += 1
+                        continue
+
                     # Mark declined points as offlimits, so those character spans don't get suggested again
                     # TODO if the document changes, the declined point spans will be incorrect. Really, we should add
                     # text_version to the Point schema and only invalidate if they are current.
@@ -369,6 +408,9 @@ def run_case(
                         logger.info(
                             f"\n✅ Doc {doc_id} scored {score:.3f} with span:\n{doc['content'][best_start:best_end]}"
                         )
+                        # The new pending point covers the service's other docs too. Also without posting, so dry runs
+                        # match production
+                        case_services.add(int(doc["service_id"]))
                     result_counts["ran_found" if success else "ran_notfound"] += 1
                     result_scores[doc_id] = {
                         "score": score,
@@ -462,6 +504,8 @@ def list_case_models_s3(s3_client) -> list[int]:
             continue
         if needs_thresholds and "thresholds.json" not in filenames:
             logger.warning(f"Skipping case {case_id}: its model has no thresholds.json in S3 yet")
+            continue
+        if case_id in AVOID_CASE_IDS:
             continue
         case_ids.append(case_id)
     return case_ids

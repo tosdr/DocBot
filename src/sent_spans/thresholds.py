@@ -267,6 +267,9 @@ def compute_case_prevalence(documents, points, comprehensive_threshold: int, en_
     Computed on the fly from the cleaned DB dumps rather than serialized, so it can't go stale.
     Also estimates the declined stratum's share of production negatives (declined_weight for production_fpr): among
     comprehensively reviewed docs without an approved point for the case, the fraction with a declined one.
+    As in the doc datasets, docs of a service with the case approved on another of its docs have unknown labels
+    (make_classification_datasets.case_service_doc_ids), so they're left out of every count, and n_reviewed varies
+    by case.
     Caveat: comprehensively reviewed docs skew toward popular services, so these are proxies, not corrected for that
     sampling bias. They also count train-split docs, whose labels get less auditing than the test split's, so missed
     points there bias prevalence low.
@@ -274,6 +277,8 @@ def compute_case_prevalence(documents, points, comprehensive_threshold: int, en_
     :return: dict from case id to
         {'prevalence': float, 'n_reviewed': int, 'n_positive': int, 'n_declined': int, 'declined_weight': float}
     """
+    # Before filtering, so approved points in another language still count
+    service_docs = make_classification_datasets.case_service_doc_ids(points, documents.service_id)
     if en_only:
         documents = documents[documents.lang == "en"].copy()
         points = points[points.lang == "en"].copy()
@@ -293,15 +298,17 @@ def compute_case_prevalence(documents, points, comprehensive_threshold: int, en_
     case_num_approved = make_classification_datasets.quoted_approved_case_counts(points)
     for case_id in case_num_approved[case_num_approved >= make_classification_datasets.MIN_APPROVED].index:
         case_doc_ids = set(approved_points[approved_points.case_id == case_id].document_id)
-        n_positive = len(case_doc_ids & reviewed_doc_ids)
-        declined_doc_ids = set(declined_points[declined_points.case_id == case_id].document_id) - case_doc_ids
-        n_declined = len(declined_doc_ids & reviewed_doc_ids)
+        # Positive docs, plus reviewed docs of services without the case approved anywhere
+        labeled_doc_ids = reviewed_doc_ids - (service_docs[case_id] - case_doc_ids)
+        n_positive = len(case_doc_ids & labeled_doc_ids)
+        declined_doc_ids = set(declined_points[declined_points.case_id == case_id].document_id) - service_docs[case_id]
+        n_declined = len(declined_doc_ids & labeled_doc_ids)
         prevalence[int(case_id)] = {
-            "prevalence": n_positive / len(reviewed_doc_ids),
-            "n_reviewed": len(reviewed_doc_ids),
+            "prevalence": n_positive / len(labeled_doc_ids),
+            "n_reviewed": len(labeled_doc_ids),
             "n_positive": n_positive,
             "n_declined": n_declined,
-            "declined_weight": n_declined / (len(reviewed_doc_ids) - n_positive),
+            "declined_weight": n_declined / (len(labeled_doc_ids) - n_positive),
         }
     return prevalence
 

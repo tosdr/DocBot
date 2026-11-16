@@ -10,15 +10,11 @@ The process before Docbot:
 - We crawl documents
 - We wait for volunteers to submit Points, which are privacy policy quotations that highlight evidence that a Case
   (privacy-related statement) is true.
-- We wait for curators, trusted volunteers, to approve or reject Points
-- We score the service A-F based on the approved Points
+- We wait for curators (trusted volunteers) to approve or reject Points
+- We score the service A-E based on the approved Points
 
-The process after is the same, but now Docbot does the initial document analysis and submits Points, along with a
-confidence score, to curators.
+Thanks to this repo, Docbot can now submit the initial document analyses, along with a confidence score, to curators.
 We achieve this by fine-tuning large language models into binary classifiers.
-
-Each week an automated job runs 123 case models in total, analyzing any new documents that were added to ToS;DR's
-database since the last run.
 
 # Contributing / Using the models
 

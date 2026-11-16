@@ -2,20 +2,20 @@ import logging
 import os
 from pathlib import Path
 
-from peft import PeftModel
 import spacy
+from peft import PeftModel
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
+from sent_spans import AVOID_CASE_IDS
 from src import inference, utils
 from src.inference import MODEL_VERSION
-
 
 logging.basicConfig(level=logging.DEBUG)
 logger = logging.getLogger(__name__)
 here = Path(__file__).parent
 
 LOCAL_PEFT_PATH = here / f"../data/models/{MODEL_VERSION}/"
-LOCAL_DUMP_VERSION = "2026-01-28"
+LOCAL_DUMP_VERSION = "2026-10-20"
 
 
 def list_case_models() -> set[int]:
@@ -35,7 +35,7 @@ def list_case_models() -> set[int]:
     if len(missing_thresholds) > 0:
         raise RuntimeError(f"Classification threshold not found for {missing_thresholds}")
 
-    return case_ids
+    return case_ids - AVOID_CASE_IDS
 
 
 def peft_path(case_id):

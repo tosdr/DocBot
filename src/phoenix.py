@@ -96,7 +96,7 @@ class Client:
         current_page = 1
         max_pages = 1
         while current_page <= max_pages:
-            # https://github.com/tosdr/API/blob/docbot/models/src/models/Points.ts#L47
+            # Served by pyapi (git.tosdr.org/tosdr/pyapi): app/api/point.py, response schema app/schemas/point/v1.py
             res = self._call(
                 "/point/v1",
                 "get",

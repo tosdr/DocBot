@@ -10,6 +10,11 @@ outscore. --include_training_data adds train-split negatives, whose scores are i
 (hence ranking against test positives only), and declined docs are under-flagged since their declined passages were
 training examples. Reviewed docs are only lightly affected, as training sees a couple of random passages from each.
 
+Docs of a service with the case approved on another of its docs are left out: whether such a doc should get its own
+point is unsettled, and the datasets no longer treat them as negatives (make_classification_datasets.case_service_doc_ids).
+Neutral cases are left out unless --include_neutral is given. Cases in FINISHED_CASES have already been audited, and
+their titles are struck through so curators skip them.
+
 Each row links to where it can be fixed on edit.tosdr.org: the doc's pending or declined points for the case when it
 has any (e.g. Docbot v3 suggestions awaiting curation), otherwise the service's annotate view. Point statuses are as of
 the DB dump the datasets were built from (make_classification_datasets.DB_DUMP_VERSION).
@@ -28,6 +33,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from sent_spans import AVOID_CASE_IDS
 from src import make_classification_datasets
 
 logging.basicConfig(level=logging.INFO)
@@ -38,6 +44,8 @@ EDIT_URL = "https://edit.tosdr.org"
 # Keep negatives that outscore at least this share of the case's test positives (see flag_negatives)
 MIN_BEATS_POS = 0.75
 NEGATIVE_SOURCES = ["reviewed", "declined"]
+# Cases curators have already audited; struck through on the page so nobody re-audits them
+FINISHED_CASES = [117, 121, 284, 285, 286, 287, 288, 490]
 MAX_PASSAGE_CHARS = 500
 MAX_NOTE_CHARS = 120
 TAG_RE = re.compile(r"<[^>]+>")
@@ -83,10 +91,25 @@ def flag_negatives(
     return pd.concat(frames, ignore_index=True)
 
 
+def drop_neutral_cases(flagged: pd.DataFrame, cases: pd.DataFrame) -> pd.DataFrame:
+    neutral = flagged.case_id.isin(cases.index[cases.classification == "neutral"])
+    logger.info(f"Leaving out {neutral.sum()} docs over {flagged.case_id[neutral].nunique()} neutral cases")
+    return flagged[~neutral]
+
+
+def drop_case_service_docs(flagged: pd.DataFrame, documents: pd.DataFrame, points: pd.DataFrame) -> pd.DataFrame:
+    """Leaves out docs of a service with the case approved on another of its docs (see module docstring)
+    :param points: all points, unfiltered, so an approved point on any doc counts
+    """
+    service_docs = make_classification_datasets.case_service_doc_ids(points, documents.service_id)
+    on_case_service = np.array([doc in service_docs[case] for case, doc in zip(flagged.case_id, flagged.id_doc)])
+    logger.info(f"Leaving out {on_case_service.sum()} docs whose service has the case approved on another doc")
+    return flagged[~on_case_service]
+
+
 def attach_points(flagged: pd.DataFrame, documents: pd.DataFrame, points: pd.DataFrame) -> pd.DataFrame:
     """
-    Adds doc/service names, each doc's points for the case (none are approved, since these are negatives), and
-    whether the service has the case approved on another of its docs (often the same clause, missed on a sibling doc)
+    Adds doc/service names and each doc's points for the case (none are approved, since these are negatives)
     """
     flagged = flagged.copy()
     names = documents.reindex(flagged.id_doc)
@@ -112,9 +135,6 @@ def attach_points(flagged: pd.DataFrame, documents: pd.DataFrame, points: pd.Dat
         sorted(doc_points.get(key, []), key=lambda p: p["id"]) for key in zip(flagged.case_id, flagged.id_doc)
     ]
 
-    approved = points[points.status == "approved"]
-    approved_case_services = set(zip(approved.case_id, approved.service_id))
-    flagged["service_has_case"] = [key in approved_case_services for key in zip(flagged.case_id, flagged.id_service)]
     # make_doc_datasets only lets pending Docbot points onto reviewed negatives, and declined negatives have a declined
     # point by definition
     flagged["action"] = [
@@ -128,13 +148,13 @@ CSS = """
 :root {
   --bg: #ffffff; --surface: #f6f7f9; --text: #1f2328; --muted: #656d76; --border: #d8dee4; --link: #0b62c4;
   --pending-bg: #fff4d6; --pending-fg: #7a4d00; --declined-bg: #fde7e9; --declined-fg: #8e1d2c;
-  --annotate-bg: #e7f0fd; --annotate-fg: #0b4a8f; --flag-bg: #e3f6ec; --flag-fg: #13643a;
+  --annotate-bg: #e7f0fd; --annotate-fg: #0b4a8f;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #0f1216; --surface: #171b21; --text: #e6e9ee; --muted: #9aa4b0; --border: #2c333c; --link: #6fb3ff;
     --pending-bg: #3d2f0a; --pending-fg: #f5cf6b; --declined-bg: #3f1a20; --declined-fg: #f4a3ae;
-    --annotate-bg: #132b48; --annotate-fg: #9cc7fb; --flag-bg: #123224; --flag-fg: #8edcb0;
+    --annotate-bg: #132b48; --annotate-fg: #9cc7fb;
   }
 }
 * { box-sizing: border-box; }
@@ -159,34 +179,9 @@ summary .muted { font-weight: 400; }
 .pending { background: var(--pending-bg); color: var(--pending-fg); }
 .declined, .other { background: var(--declined-bg); color: var(--declined-fg); }
 .annotate { background: var(--annotate-bg); color: var(--annotate-fg); }
-.flag { background: var(--flag-bg); color: var(--flag-fg); }
 .point { margin-bottom: 4px; }
 .note { font-size: 12px; }
-"""
-
-
-def _column_notes(include_training_data: bool) -> str:
-    split = ""
-    if include_training_data:
-        split = (
-            "<li><b>Split</b>: <i>test</i> docs decide the shipped thresholds, so fix those first. <i>train</i> docs "
-            "help the next model train on cleaner labels. Their scores come from the model that trained on them, so "
-            "declined docs especially are under-flagged. <i>stop</i> docs are train-split docs held out for early "
-            "stopping, scored honestly.</li>"
-        )
-    return f"""
-<ul>
-  <li><b>Outscores</b>: the share of the case's test-split positive docs that this negative scores above. It's the sort
-    key; the raw <b>score</b> is for reference.</li>
-  <li><b>Source</b>: <i>reviewed</i> docs are from comprehensively reviewed services and have no point for the case;
-    <i>declined</i> docs have a point for the case that a curator declined.</li>
-  {split}
-  <li><b>Passage</b>: the text the model scored highest in the doc.</li>
-  <li><b>Fix here</b>: the doc's points for the case (pending ones, such as Docbot v3 suggestions, can be approved
-    directly; declined ones can be reopened), or the service's annotate view when the doc has none.</li>
-  <li><span class="badge flag">case on another doc</span>: the service already has this case approved on a different
-    document, so the same clause may just be missing from this one.</li>
-</ul>
+.finished { text-decoration: line-through; color: var(--muted); }
 """
 
 
@@ -207,7 +202,6 @@ def _row_html(rank: int, row, show_split: bool) -> str:
         fix = "".join(_point_html(p) for p in row.points)
     else:
         fix = f'<a href="{EDIT_URL}/services/{row.id_service}/annotate">Annotate service</a>'
-    flag = ' <span class="badge flag">case on another doc</span>' if row.service_has_case else ""
     doc_name = html.escape(str(row.name_doc)) if pd.notna(row.name_doc) else "document"
     return (
         "<tr>"
@@ -216,7 +210,7 @@ def _row_html(rank: int, row, show_split: bool) -> str:
         f'<td class="num">{row.pred_score:.4f}</td>'
         f"<td>{html.escape(row.source)}</td>"
         + (f"<td>{html.escape(row.split)}</td>" if show_split else "")
-        + f"<td>{html.escape(str(row.name_service))}{flag}</td>"
+        + f"<td>{html.escape(str(row.name_service))}</td>"
         f'<td><a href="{EDIT_URL}/documents/{row.id_doc}">{doc_name}</a> <span class="muted">#{row.id_doc}</span></td>'
         f'<td class="passage">{html.escape(row.passage)}</td>'
         f"<td>{fix}</td>"
@@ -229,13 +223,20 @@ def _counts(case_df: pd.DataFrame) -> dict[str, int]:
 
 
 def render_html(
-    flagged: pd.DataFrame, cases: pd.DataFrame, model_version: str, min_beats_pos: float, include_training_data: bool
+    flagged: pd.DataFrame,
+    cases: pd.DataFrame,
+    model_version: str,
+    min_beats_pos: float,
+    include_training_data: bool,
+    include_neutral: bool,
 ) -> str:
     split_header = "<th>Split</th>" if include_training_data else ""
     index_rows, sections = [], []
     for case_id, case_df in flagged.groupby("case_id", sort=True):
         case_df = case_df.sort_values(["beats_pos", "pred_score"], ascending=False)
         title = html.escape(str(cases.loc[case_id, "title"])) if case_id in cases.index else ""
+        if case_id in FINISHED_CASES:
+            title = f'<span class="finished">{title}</span>'
         counts = _counts(case_df)
         index_rows.append(
             f'<tr><td class="num"><a href="#case-{case_id}">{case_id}</a></td><td>{title}</td>'
@@ -257,13 +258,7 @@ def render_html(
     totals = _counts(flagged)
     total_counts = ", ".join(f"{n} {action}" for action, n in totals.items() if n)
     scope = "test and train splits" if include_training_data else "test split"
-    if include_training_data:
-        scoring = (
-            "Test docs were scored by a model that never trained on them; train docs by the model that trained on "
-            "them, which may have partly fit their labels."
-        )
-    else:
-        scoring = "The model never trained on these docs, and their labels decide the thresholds that ship with it."
+    neutral_note = "" if include_neutral else " · neutral cases left out"
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -275,14 +270,22 @@ def render_html(
 <body id="top">
 <h1>Likely mislabeled negatives ({model_version} case models, {scope})</h1>
 <p class="meta">Generated {date.today().isoformat()} · DB dump {make_classification_datasets.DB_DUMP_VERSION}
-  (point statuses as of then) · {len(flagged)} docs over {flagged.case_id.nunique()} cases ({total_counts})</p>
+  (point statuses as of then) · {len(flagged)} docs over {flagged.case_id.nunique()} cases ({total_counts}){neutral_note}</p>
 <div class="intro">
-<p>These docs are labeled negative for a case, yet the {model_version} model scores them above at least
-  {min_beats_pos:.0%} of the case's positive docs. A few of them per case are enough to cap recall at high
-  precision, and many are missed points. Within each case they're sorted worst first. {scoring}</p>
-{_column_notes(include_training_data)}
+<p>We need a cleaner dataset to measure the precision of docbot. We are using a set of ~500 comprehensively reviewed services to assume that if a case was *not* found
+by the annotator, it must not be present in the ToS. However, our latest model ({model_version}) is finding many legitimate points that just weren't annotated.</p><p>
+Please use this file to go through and fix missing points, if Docbot's finding was indeed legitimate. For some of these, an older model (v3) has already found
+ the same quote and submitted it to Phoenix, so you can simply approve. For others, you will need to click to the annotation page and highlight the quote yourself.</p>
+ <p> Other things to keep in mind:
+ <ul>
+ <li>Docbot makes mistakes, so please check carefully</li>
+ <li>Let us know which Case IDs you are going through, so we don't duplicate efforts</li>
+ <li>Points are left out if the service already has an existing approved/pending point on a different doc.</li>
+ <li>Cases with a <span class="finished">struck-through</span> title have already been audited, so please skip them</li>
+</ul>
+</p>
 </div>
-<h2>Cases</h2>
+<h2>Summary table of Cases</h2>
 <div class="scroll"><table>
 <thead><tr><th>Case</th><th>Title</th><th>Docs</th><th>Pending point</th><th>Declined point</th>
 <th>No point (annotate)</th></tr></thead>
@@ -294,12 +297,21 @@ def render_html(
 """
 
 
-def run(model_version: str, min_beats_pos: float, sources: list[str], include_training_data: bool = False) -> Path:
+def run(
+    model_version: str,
+    min_beats_pos: float,
+    sources: list[str],
+    include_training_data: bool = False,
+    include_neutral: bool = False,
+) -> Path:
     training_dir = here / f"../data/training/{model_version}"
     doc_pred_path = training_dir / "doc_pred.pkl"
     logger.info(f"Loading doc predictions from {doc_pred_path}")
     with open(doc_pred_path, "rb") as f:
         doc_results: dict[int, pd.DataFrame] = pickle.load(f)
+    for case_id in AVOID_CASE_IDS:
+        if case_id in doc_results:
+            del doc_results[case_id]
 
     for df in doc_results.values():
         # Train-split docs held out for early stopping were scored honestly, unlike the rest of the train split
@@ -311,12 +323,19 @@ def run(model_version: str, min_beats_pos: float, sources: list[str], include_tr
     logger.info(f"By split: {flagged.split.value_counts().to_dict()}")
 
     cases, documents, points = make_classification_datasets.load_clean_dumps()
+    if not include_neutral:
+        flagged = drop_neutral_cases(flagged, cases)
+    flagged = drop_case_service_docs(flagged, documents, points)
+    cases = cases.drop(list(AVOID_CASE_IDS))
+    points = points[~points.case_id.isin(AVOID_CASE_IDS)]
     flagged = attach_points(flagged, documents, points)
     logger.info(f"Fix-here actions: {_counts(flagged)}")
 
-    suffix = "_with_train" if include_training_data else ""
+    suffix = ("_with_train" if include_training_data else "") + ("_with_neutral" if include_neutral else "")
     out_path = (training_dir / f"comprehensive_negatives_audit{suffix}.html").resolve()
-    out_path.write_text(render_html(flagged, cases, model_version, min_beats_pos, include_training_data))
+    out_path.write_text(
+        render_html(flagged, cases, model_version, min_beats_pos, include_training_data, include_neutral)
+    )
     logger.info(f"Wrote {out_path}")
     return out_path
 
@@ -337,6 +356,11 @@ if __name__ == "__main__":
         "only the test split, whose labels decide the shipped thresholds, is audited",
     )
     parser.add_argument(
+        "--include_neutral",
+        action="store_true",
+        help="Also audit cases classified as neutral (written with a _with_neutral suffix). By default they're left out",
+    )
+    parser.add_argument(
         "--min_beats_pos",
         type=float,
         default=MIN_BEATS_POS,
@@ -351,4 +375,5 @@ if __name__ == "__main__":
         args.min_beats_pos,
         args.sources.split(","),
         include_training_data=args.include_training_data,
+        include_neutral=args.include_neutral,
     )

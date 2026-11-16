@@ -39,6 +39,7 @@ from transformers import (
 )
 
 import wandb
+from sent_spans import AVOID_CASE_IDS
 from src import aws_auth, inference, make_classification_datasets, tfidf, utils
 from src.sent_spans import RESULTS_S3_BUCKET, TEST_CASE_IDS, train_push, trainer_callbacks
 
@@ -887,7 +888,7 @@ if __name__ == "__main__":
     if args.debug:
         cases_to_train = {232, 216}
     elif args.all:
-        cases_to_train = dataset_dict.keys()
+        cases_to_train = set(dataset_dict.keys()) - AVOID_CASE_IDS
     else:
         # Enough to reason about hyperparameters, not enough to take forever
         cases_to_train = set(TEST_CASE_IDS)

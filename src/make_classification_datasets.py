@@ -13,6 +13,7 @@ import pandas as pd
 import spacy
 from tqdm import tqdm
 
+from sent_spans import AVOID_CASE_IDS
 from src import utils
 
 logging.basicConfig(level=logging.INFO)
@@ -57,8 +58,11 @@ during inference).
         'doc_random', random sentence segments from the docs of approved points
         'reviewed_random', random sentence segments from comprehensively reviewed docs
     ]
-Negative instances were designed to allow models to learn the exact patterns showing evidence for cases, without 
+Negative instances were designed to allow models to learn the exact patterns showing evidence for cases, without
 just learning what topical words are.
+Apart from 'surrounding' and 'doc_random' (spans of approved docs), negatives never come from a doc of a service that
+has the case approved, since a service's other docs often hold the same evidence unannotated or declined
+(case_service_doc_ids).
 
 Instances of the document datasets look very similar to the `documents` table exported from the DB, but with ['split',
 'text', 'label', 'source']
@@ -66,7 +70,8 @@ Instances of the document datasets look very similar to the `documents` table ex
         'approved', annotated by a human and approved by curator
         'declined', annotated by a human and declined by curator
         'reviewed', comprehensively reviewed docs that don't have an approved point for the case
-    ] 
+    ]
+Negatives (declined and reviewed) leave out all docs of services with the case approved (case_service_doc_ids).
 """
 
 
@@ -245,7 +250,14 @@ def _make_surrounding(approved_df, sample_window_size_fn, sent_boundaries, targe
 
 
 def _make_random_reviewed(
-    approved, documents, points, sample_window_size_fn, sent_boundaries, target_case, comprehensive_threshold: int
+    approved,
+    documents,
+    points,
+    sample_window_size_fn,
+    sent_boundaries,
+    target_case,
+    comprehensive_threshold: int,
+    service_doc_ids: set[int],
 ):
     # There is an is_comprehensively_reviewed feature, but also make sure a min number of points were approved for
     # the doc. Avoid any docs that have a point for the case in question.
@@ -253,10 +265,11 @@ def _make_random_reviewed(
         documents.is_comprehensively_reviewed & (documents.num_approved >= comprehensive_threshold)
     ]
     # We'll avoid docs that already have a point for the case, except pending docbot points are ok (we don't want the
-    # bias of the previously released model to leak)
+    # bias of the previously released model to leak). Also avoid docs of services with the case approved on another
+    # doc, whose labels are unknown (see case_service_doc_ids)
     case_points = points[points.case_id == target_case.id]
     case_points_minus_pending_docbot = case_points[case_points.ml_score.isna() | (case_points.status != "pending")]
-    documents_to_avoid = set(case_points_minus_pending_docbot.document_id.unique())
+    documents_to_avoid = set(case_points_minus_pending_docbot.document_id.unique()) | service_doc_ids
     eligible_docs = eligible_docs[~eligible_docs.id_doc.isin(documents_to_avoid)]
 
     reviewed_random = []
@@ -332,12 +345,16 @@ def _make_random_from_approved(approved, instance_df, sample_window_size_fn, sen
     )
 
 
-def _make_topical(approved, cases, points, target_case):
+def _make_topical(approved, cases, points, target_case, service_doc_ids: set[int]):
     topical = points[
         (points.case_id != target_case.id)
         & (points.case_id.isin(cases[cases.topic_id == target_case.topic_id].id))
         & (points.status == "approved")
     ]
+    # Same-topic cases often quote the same passage, so topical points must be checked for overlap with the case's
+    # approved points below. That can't be done on a service's other docs, where the case's passage may be unannotated
+    # (see case_service_doc_ids), so leave those out
+    topical = topical[~topical.document_id.isin(service_doc_ids - set(approved.document_id))]
     # Remove those that overlap with approved points of the target case
     to_remove = set()
     for i, point in topical.iterrows():
@@ -380,6 +397,29 @@ def quoted_approved_case_counts(points) -> pd.Series:
     return quoted_approved.case_id.value_counts()
 
 
+def case_service_doc_ids(points: pd.DataFrame, doc_service: pd.Series) -> dict[int, set[int]]:
+    """For each case, every doc of the services that have an approved point for the case on any of their docs.
+
+    A case can hold for several of a service's docs (e.g. a privacy policy and ToS sharing a clause), but curators
+    have been inconsistent about annotating more than one, and often decline a valid point because the service already
+    has the case approved on another doc. So a service's docs other than the approved ones have unknown labels for the
+    case, and no negatives are drawn from them. Declined points on the approved docs are left out too (often declined
+    only because there's a better one). Shared with sent_spans.thresholds.compute_case_prevalence and
+    audit_comprehensive_negatives so the eval set, the prevalence estimate and the audit all leave out the same docs.
+    In production, apply_docbot.run_case skips these docs too (see the TODO there on undoing this policy).
+    :param points: all points, before any language/quote filtering, so an approved point on any doc counts
+    :param doc_service: service id by doc id, from the documents table (points' own service_id occasionally disagrees
+        with their document's, as in assign_splits)
+    :return: defaultdict, so cases with no approved points map to an empty set
+    """
+    approved = points[points.status == "approved"]
+    approved_services = approved.document_id.map(doc_service)
+    service_docs = collections.defaultdict(set)
+    for case_id, services in approved_services.groupby(approved.case_id):
+        service_docs[int(case_id)] = set(doc_service.index[doc_service.isin(set(services.dropna()))])
+    return service_docs
+
+
 def make_sent_span_datasets(
     cases, documents, points, pending_not_found: dict[int, set[int]], comprehensive_threshold: int, en_only=True
 ) -> dict[int, pd.DataFrame]:
@@ -394,6 +434,8 @@ def make_sent_span_datasets(
             `source` is one of ['approved', 'declined', 'surrounding', 'topical', 'random']
     """
     cases = cases.copy()  # num_approved is attached below; don't mutate the caller's frame
+    # Before filtering, so approved points without a quote or in another language still count
+    service_docs = case_service_doc_ids(points, documents.service_id)
     if en_only:
         documents = documents[documents.lang == "en"].copy()
         points = points[points.lang == "en"].copy()
@@ -427,6 +469,7 @@ def make_sent_span_datasets(
             sample_window_size_fn,
             pending_not_found,
             comprehensive_threshold,
+            service_docs[target_case.id],
         )
     return case_datasets
 
@@ -441,7 +484,9 @@ def _build_sent_span_case_dataset(
     sample_window_size_fn,
     pending_not_found,
     comprehensive_threshold,
+    service_doc_ids: set[int],
 ) -> pd.DataFrame:
+    """:param service_doc_ids: the case's entry from case_service_doc_ids"""
     logger.info(f"{('=' * 20)} Case {case_i} {('=' * 20)}")
 
     # Use approved points as a starting point. Rename `id` -> `point_id` here so all sources share the same schema.
@@ -451,13 +496,13 @@ def _build_sent_span_case_dataset(
 
     # Declined points, minus a few edge cases
     declined = points[(points.case_id == target_case.id) & (points.status == "declined")]
-    # Avoid points whose doc already has an approved point (often declined only because there's a better one)
-    has_approved = declined.document_id.isin(set(approved.document_id))
+    # Avoid points on any doc of a service with the case approved, which are often valid (see case_service_doc_ids)
+    on_case_service = declined.document_id.isin(service_doc_ids)
     # Avoid points that were ever in a pending-not-found status, in case they are true negatives
     was_pending_not_found = declined.id.isin(pending_not_found[case_i])
-    declined = declined[~has_approved & ~was_pending_not_found]
+    declined = declined[~on_case_service & ~was_pending_not_found]
     logger.info(
-        f"{len(declined)} declined points (excluded {has_approved.sum()} with approved doc,"
+        f"{len(declined)} declined points (excluded {on_case_service.sum()} on a service with the case approved,"
         f" {was_pending_not_found.sum()} pending-not-found)"
     )
     declined = declined.assign(label="negative", source="declined", point_id=declined.id).drop("id", axis=1)
@@ -467,7 +512,7 @@ def _build_sent_span_case_dataset(
     logger.info(f"{len(surrounding_df)} surrounding points")
 
     # Approved points of the same topic but a different case
-    topical = _make_topical(approved, cases, points, target_case)
+    topical = _make_topical(approved, cases, points, target_case, service_doc_ids)
     logger.info(f"{len(topical)} topical points")
 
     # Random segments from the rest of approved docs. Pre-merge what we have so far so doc_random can
@@ -481,7 +526,14 @@ def _build_sent_span_case_dataset(
 
     # Random segments of comprehensively reviewed docs
     reviewed_random_df = _make_random_reviewed(
-        approved, documents, points, sample_window_size_fn, sent_boundaries, target_case, comprehensive_threshold
+        approved,
+        documents,
+        points,
+        sample_window_size_fn,
+        sent_boundaries,
+        target_case,
+        comprehensive_threshold,
+        service_doc_ids,
     )
     logger.info(f"{len(reviewed_random_df)} random points from reviewed docs")
 
@@ -527,6 +579,8 @@ def make_doc_datasets(
             `source` is one of ['approved', 'declined', 'random']
     """
     cases = cases.copy()  # num_approved is attached below; don't mutate the caller's frame
+    # Before filtering, so approved points in another language still count
+    service_docs = case_service_doc_ids(points, documents.service_id)
     if en_only:
         documents = documents[documents.lang == "en"].copy()
         points = points[points.lang == "en"].copy()
@@ -556,9 +610,10 @@ def make_doc_datasets(
         approved_docs = documents.reindex(approved.document_id.unique()).dropna(subset=["id_doc"])
         approved_docs = approved_docs.assign(label="positive", source="approved")
 
-        # Docs with declined points, minus a few edge cases
+        # Docs with declined points, minus a few edge cases. Leave out every doc of a service with the case approved,
+        # not just the approved docs: a declined point on another of its docs is often valid (see case_service_doc_ids)
         declined_points = case_points[case_points.status == "declined"]
-        declined_doc_ids = set(declined_points.document_id.unique()) - set(approved_docs.id_doc)
+        declined_doc_ids = set(declined_points.document_id.unique()) - service_docs[target_case.id]
         # Also filter out any docs with points that were ever pending-not-found, just in case it's a true negative
         pending_not_found_docs = set()
         for point_id in pending_not_found[case_i]:
@@ -569,9 +624,10 @@ def make_doc_datasets(
         declined_docs = declined_docs.assign(label="negative", source="declined")
 
         # All comprehensively reviewed docs. Avoid any docs that have a point for the case, except pending
-        # docbot points (we don't want the bias of the previously released model to leak)
+        # docbot points (we don't want the bias of the previously released model to leak), and docs of services with
+        # the case approved on another doc, whose labels are unknown (see case_service_doc_ids)
         case_points_minus_pending_docbot = case_points[case_points.ml_score.isna() | (case_points.status != "pending")]
-        documents_to_avoid = set(case_points_minus_pending_docbot.document_id.unique())
+        documents_to_avoid = set(case_points_minus_pending_docbot.document_id.unique()) | service_docs[target_case.id]
         reviewed_docs = comprehensively_reviewed_docs[~comprehensively_reviewed_docs.id_doc.isin(documents_to_avoid)]
         reviewed_docs = reviewed_docs.assign(label="negative", source="reviewed")
 

@@ -10,7 +10,7 @@ from src import utils
 
 here = Path(__file__).parent
 
-VERSION = "2026-01-28"
+VERSION = "2026-10-20"
 USE_PARSER_SENTS = True
 USE_MD = True
 
