@@ -49,13 +49,23 @@ We create training corpora from database dumps. The first step is to convert fro
 - `pg_restore -d phoenix -cC path/to/dump.sql`
 - Log into psql with `psql -d phoenix -U phoenix`, confirm all tables exist with `\dt`. Tables can be inspected with
   i.e. `\d+ topics`
-- Run `sql_to_pandas.py` to load the tables and save them as pickled pandas DataFrames in `data/db_dumps/`
+- Run `src/data_prep/sql_to_pandas.py` to load the tables and save them as pickled pandas DataFrames in `data/db_dumps/`
 
 ### Creating datasets
 
-Run `src/clean_data.py` on the output of `sql_to_pandas.py` to clean the data (or step through the same cleaning
-interactively in `notebooks/explore.py`), and then see `make_classification_datasets.py` to turn that into a
-classification dataset apt for training or eval.
+Run `src/data_prep/clean_data.py` on the output of `sql_to_pandas.py` to clean the data (or step through the same
+cleaning interactively in `notebooks/explore.py`), and then see `src/data_prep/make_classification_datasets.py` to turn
+that into a classification dataset apt for training or eval.
+
+### Auditing the test split
+
+Thresholds are chosen on the test split, so its labels are audited for missed points.
+`src/data_prep/audit_negatives.py --model_version v4.5` writes an HTML page of the test negatives a model scores highest
+to `data/audits/negatives_{model_version}_{db_dump}_beats75.html`, for curators to fix in Phoenix. When they finish
+cases, record them with `--mark_finished 127,128` (and the same options the page was built with), which adds the cases'
+flagged docs to `src/data_prep/audit_ledger.csv` (checked into git) with a hash of their text. Pages hide docs already
+in the ledger unless their text has changed since, and `thresholds.json` reports each operating point's audit
+coverage. Mark finished cases before bumping the DB dump version.
 
 ## Training models
 
@@ -92,7 +102,7 @@ docker build --platform linux/amd64 -f Dockerfile.train -t tosdr-train:latest .
 ### `explore.py`
 
 A [marimo](https://marimo.io) notebook for exploratory data analysis and working out our data cleaning (copied over to
-`clean_data.py`)
+`src/data_prep/clean_data.py`)
 
 Data that was removed:
 

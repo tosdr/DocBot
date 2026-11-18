@@ -6,7 +6,7 @@ from argparse import ArgumentParser
 
 import boto3
 
-from src import make_classification_datasets
+from src.data_prep import make_classification_datasets
 from src.sent_spans import TEST_CASE_IDS
 
 logging.basicConfig(level=logging.INFO)

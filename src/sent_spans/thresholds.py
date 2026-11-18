@@ -9,7 +9,8 @@ import boto3
 import numpy as np
 import pandas as pd
 
-from src import inference, make_classification_datasets
+from src import inference
+from src.data_prep import make_classification_datasets
 from src.sent_spans import RESULTS_S3_BUCKET, train_push
 
 logging.basicConfig(level=logging.INFO)
@@ -38,8 +39,13 @@ bound instead (precision_lower_bound): a target counts as met only where the bou
 The F-beta operating point is the optimum of the point-estimate curve, with its bound reported alongside.
 
 Labels come from the current doc datasets rather than the ones the model trained with (load_test_predictions), so after
-test-split labels are audited (audit_comprehensive_negatives.py) and the datasets rebuilt, thresholds can be recomputed
+test-split labels are audited (data_prep/audit_negatives.py) and the datasets rebuilt, thresholds can be recomputed
 without retraining. make_classification_datasets.service_split keeps the scored test docs in the test split.
+
+Each operating point also reports its audit coverage: the share of test negatives at or above its threshold that were
+audited on their current text (data_prep/audit_ledger.py). Those negatives are its false positives, so at full coverage its
+precision rests on audited labels. Below that, some of them may be missed points, and precision is understated until
+the rest are audited (e.g. on a new model's audit page, which only shows docs not yet audited).
 
 Results are written as thresholds.json into each case's model version directory
 (data/models/{model_version}/{case_id}/) — the same layout inference.get_threshold() loads from in production.
@@ -165,14 +171,15 @@ def _index_for_fbeta(recall, precision, beta: float) -> int | None:
 
 
 def _test_scores(test_doc_df: pd.DataFrame) -> dict[str, np.ndarray]:
-    """Splits a case's test-split doc scores into positives, reviewed- and declined-source negatives, and all
-    negatives"""
+    """Splits a case's test-split doc scores into positives, reviewed- and declined-source negatives, all negatives,
+    and audited negatives"""
     negatives = test_doc_df[test_doc_df.label == "negative"]
     return {
         "pos": test_doc_df[test_doc_df.label == "positive"].pred_score.to_numpy(),
         "reviewed_neg": negatives[negatives.source == "reviewed"].pred_score.to_numpy(),
         "declined_neg": negatives[negatives.source == "declined"].pred_score.to_numpy(),
         "all_neg": negatives.pred_score.to_numpy(),
+        "audited_neg": negatives[negatives.audited].pred_score.to_numpy(),
     }
 
 
@@ -194,6 +201,7 @@ def _operating_point(
     threshold = float(thresholds[i])
     n_pos_above = int((scores["pos"] >= threshold).sum())
     n_neg_above = int((scores["all_neg"] >= threshold).sum())
+    n_audited_neg_above = int((scores["audited_neg"] >= threshold).sum())
     op.update(
         {
             "attainable": True,
@@ -206,6 +214,9 @@ def _operating_point(
             "n_pos_above": n_pos_above,
             "n_reviewed_neg_above": int((scores["reviewed_neg"] >= threshold).sum()),
             "n_declined_neg_above": int((scores["declined_neg"] >= threshold).sum()),
+            "n_audited_neg_above": n_audited_neg_above,
+            # Share of the negatives above the threshold whose labels were audited (None: no negatives above)
+            "audit_coverage": n_audited_neg_above / n_neg_above if n_neg_above else None,
         }
     )
     return op
@@ -254,6 +265,7 @@ def compute_case_thresholds(test_doc_df: pd.DataFrame, prevalence_entry: dict, c
         "n_test_pos": len(scores["pos"]),
         "n_test_reviewed_neg": len(scores["reviewed_neg"]),
         "n_test_declined_neg": len(scores["declined_neg"]),
+        "n_test_audited_neg": len(scores["audited_neg"]),
         "dataset_version": make_classification_datasets.LATEST_VERSION,
         "operating_points": operating_points,
     }
@@ -318,7 +330,8 @@ def load_test_predictions(model_version: str) -> dict[int, pd.DataFrame]:
     Test-split doc scores by case (train.py output), with labels and sources from the current doc datasets rather than
     the ones the model trained with, so label fixes from auditing take effect without retraining. Current test docs
     the model never scored (e.g. new in a later DB dump) are left out, with a warning.
-    :return: dict from case id to the case's current test docs [id_doc, id_service, label, source, pred_score]
+    :return: dict from case id to the case's current test docs [id_doc, id_service, label, source, audited,
+        pred_score]
     """
     doc_pred_path = here / f"../../data/training/{model_version}/doc_pred.pkl"
     logger.info(f"Loading doc predictions from {doc_pred_path}")
@@ -337,7 +350,7 @@ def load_test_predictions(model_version: str) -> dict[int, pd.DataFrame]:
             logger.warning(f"Case {case_id} is no longer in the doc datasets, skipping")
             continue
         test_docs = current[case_id]
-        test_docs = test_docs.loc[test_docs.split == "test", ["id_doc", "id_service", "label", "source"]]
+        test_docs = test_docs.loc[test_docs.split == "test", ["id_doc", "id_service", "label", "source", "audited"]]
         merged = test_docs.merge(
             case_scores.rename(columns={"label": "trained_label"}), on="id_doc", how="left", indicator=True
         )
@@ -364,12 +377,16 @@ def run(model_version: str, upload: bool = False):
 
     s3_client = boto3.client("s3", region_name=train_push.AWS_REGION) if upload else None
 
+    fbeta_coverage = []
     for case_id, test_doc_df in test_preds.items():
         if case_id not in prevalence:
             logger.warning(f"Case {case_id} has no prevalence estimate, skipping")
             continue
         artifact = compute_case_thresholds(test_doc_df, prevalence[case_id], case_id)
         artifact["model_version"] = model_version
+        fbeta = artifact["operating_points"][0]
+        if fbeta.get("audit_coverage") is not None:
+            fbeta_coverage.append(fbeta["audit_coverage"])
 
         out_dir = inference.model_dir(case_id, model_version)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -384,6 +401,13 @@ def run(model_version: str, upload: bool = False):
             s3_client.upload_file(
                 out_path.as_posix(), RESULTS_S3_BUCKET, s3_key, ExtraArgs={"ContentType": "application/json"}
             )
+
+    fbeta_coverage = np.array(fbeta_coverage)
+    logger.info(
+        f"Audit coverage of negatives above the fbeta15 threshold, over {len(fbeta_coverage)} cases with any: "
+        f"{(fbeta_coverage == 1).sum()} fully audited, {((fbeta_coverage > 0) & (fbeta_coverage < 1)).sum()} partly, "
+        f"{(fbeta_coverage == 0).sum()} not at all"
+    )
 
 
 if __name__ == "__main__":

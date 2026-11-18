@@ -17,7 +17,8 @@ from textacy import extract
 from textacy.representations.vectorizers import Vectorizer
 from tqdm import tqdm
 
-from src import make_classification_datasets, utils
+from src import utils
+from src.data_prep import make_classification_datasets
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)

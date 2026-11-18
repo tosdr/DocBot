@@ -20,9 +20,10 @@ from peft import PeftModel
 from tqdm import tqdm
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-from sent_spans import AVOID_CASE_IDS
-from src import apply_local, aws_auth, inference, make_classification_datasets, phoenix, utils
+from src import apply_local, aws_auth, inference, phoenix, utils
+from src.data_prep import make_classification_datasets
 from src.inference import MODEL_VERSION
+from src.sent_spans import AVOID_CASE_IDS
 
 """
 Script run weekly within ToS;DR to apply our case models to any recently crawled privacy/terms documents.

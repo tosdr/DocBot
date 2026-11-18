@@ -19,8 +19,9 @@ def _(mo):
 
     This is a [marimo](https://marimo.io) notebook (migrated from Jupyter). Because marimo requires each variable be
     defined in a single cell, the five entity frames are each bound once to their cleaned value; the raw dumps are
-    `raw_*`. The same cleaning is available as a standalone script in `src/clean_data.py` — notebooks are intentionally
-    kept out of data pipelines, but the cleaning lives here too since *what* to clean is itself an EDA outcome.
+    `raw_*`. The same cleaning is available as a standalone script in `src/data_prep/clean_data.py` — notebooks are
+    intentionally kept out of data pipelines, but the cleaning lives here too since *what* to clean is itself an EDA
+    outcome.
     """)
     return
 

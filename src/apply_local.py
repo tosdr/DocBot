@@ -6,9 +6,9 @@ import spacy
 from peft import PeftModel
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-from sent_spans import AVOID_CASE_IDS
 from src import inference, utils
 from src.inference import MODEL_VERSION
+from src.sent_spans import AVOID_CASE_IDS
 
 logging.basicConfig(level=logging.DEBUG)
 logger = logging.getLogger(__name__)

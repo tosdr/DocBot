@@ -39,9 +39,9 @@ from transformers import (
 )
 
 import wandb
-from sent_spans import AVOID_CASE_IDS
-from src import aws_auth, inference, make_classification_datasets, tfidf, utils
-from src.sent_spans import RESULTS_S3_BUCKET, TEST_CASE_IDS, train_push, trainer_callbacks
+from src import aws_auth, inference, tfidf, utils
+from src.data_prep import make_classification_datasets
+from src.sent_spans import AVOID_CASE_IDS, RESULTS_S3_BUCKET, TEST_CASE_IDS, train_push, trainer_callbacks
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -291,7 +291,7 @@ def finetune(sent_spans_df, doc_df, case_id, cfg: TrainConfig, doc_sent_boundari
     - a copy of `sent_spans_df`, with `pred` set to a softmax probability of positive classification for test-split
       instances (NaN for the rest)
     - a copy of `doc_df` with DOC_PRED_COLS for every doc, plus a `stopping_slice` flag. Train-split docs are scored
-      too, so their labels can be audited (audit_comprehensive_negatives.py --include_training_data), but those scores
+      too, so their labels can be audited (data_prep/audit_negatives.py --include_training_data), but those scores
       are in-sample: metrics and thresholds use the test split alone.
     """
     tokenizer = AutoTokenizer.from_pretrained(cfg.model_base)

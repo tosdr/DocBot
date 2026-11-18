@@ -13,8 +13,8 @@ import pandas as pd
 import spacy
 from tqdm import tqdm
 
-from sent_spans import AVOID_CASE_IDS
 from src import utils
+from src.data_prep import audit_ledger
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -23,8 +23,9 @@ here = Path(__file__).parent
 MIN_APPROVED = 40  # Focus on cases with enough approved points to fine-tune and evaluate
 # Share of services whose docs form the test split, which is held out of training for evaluation and threshold selection
 TEST_FRACTION = 0.3
-# Salts the service hash behind service_split(). Changing it or TEST_FRACTION reassigns services, which throws away any
-# label auditing done on the test split, so treat both as fixed
+# Salts the service hash behind service_split(). Changing it, or lowering TEST_FRACTION, moves audited test services
+# into training (check_audited_docs_in_test fails the build if so), so treat both as fixed. Raising TEST_FRACTION only
+# moves train services into test.
 SPLIT_SALT = "docbot-test-split"
 # A doc needs this many approved points before we treat it as reviewed comprehensively enough to use as a negative.
 # Shared with sent_spans.thresholds.compute_case_prevalence so the prevalence denominator matches the `reviewed`
@@ -36,11 +37,11 @@ DB_DUMP_VERSION = "2026-10-20"
 LATEST_VERSION = "v1"
 
 # Outputs are saved here
-SENT_SPAN_LOC = here / f"../data/db_dumps/{DB_DUMP_VERSION}/sent_span_classification_{LATEST_VERSION}.pkl"
-DOC_LOC = here / f"../data/db_dumps/{DB_DUMP_VERSION}/doc_classification_{LATEST_VERSION}.pkl"
+SENT_SPAN_LOC = here / f"../../data/db_dumps/{DB_DUMP_VERSION}/sent_span_classification_{LATEST_VERSION}.pkl"
+DOC_LOC = here / f"../../data/db_dumps/{DB_DUMP_VERSION}/doc_classification_{LATEST_VERSION}.pkl"
 
 """
-This module takes database dumps (cleaned up by src/clean_data.py) and forms two binary text classification datasets
+This module takes database dumps (cleaned up by clean_data.py) and forms two binary text classification datasets
 for each case: 1) sentence spans that look similar to points, 2) documents
 We create both at the same time so they share one train/test split (service_split). This allows us to compare full
 document classification approaches (e.g. sequence tagging) with those that work on sentence spans.
@@ -82,8 +83,20 @@ def load_sent_span() -> dict[int, pd.DataFrame]:
 
 
 def load_docs() -> dict[int, pd.DataFrame]:
+    """
+    Doc datasets by case, plus an `audited` column: whether a curator has checked the row's label on the doc's current
+    text (audit_ledger). It's joined here rather than at build time so newly marked audits take effect without
+    rebuilding the datasets.
+    """
     with open(DOC_LOC, "rb") as f:
-        return pickle.load(f)
+        doc_datasets: dict[int, pd.DataFrame] = pickle.load(f)
+    for case_id, df in doc_datasets.items():
+        df["audited"] = False
+        for kind in audit_ledger.KINDS:
+            rows = df.label == kind
+            status = audit_ledger.audit_status(kind, [case_id] * rows.sum(), df.id_doc[rows], df.text[rows])
+            df.loc[rows, "audited"] = status == "audited"
+    return doc_datasets
 
 
 def load_clean_dumps() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -92,7 +105,7 @@ def load_clean_dumps() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     (e.g. the is_comprehensively_reviewed flag, which lives on services).
     :return: (cases, documents, points); documents carry service columns and keep their doc-id index.
     """
-    dump_dir = here / f"../data/db_dumps/{DB_DUMP_VERSION}"
+    dump_dir = here / f"../../data/db_dumps/{DB_DUMP_VERSION}"
     cases = pd.read_pickle(dump_dir / "cases_clean.pkl")
     documents = pd.read_pickle(dump_dir / "documents_clean.pkl")
     points = pd.read_pickle(dump_dir / "points_clean.pkl")
@@ -148,7 +161,7 @@ def get_sent_boundaries(documents) -> dict[int, list[int]]:
         hasher.update(text.encode("utf-8", errors="replace"))
     content_hash = hasher.hexdigest()[:10]
     # Since this can take ~20 minutes, cache
-    cache_loc = here / f"../data/db_dumps/{DB_DUMP_VERSION}/doc_sentences_{content_hash}.pkl"
+    cache_loc = here / f"../../data/db_dumps/{DB_DUMP_VERSION}/doc_sentences_{content_hash}.pkl"
     try:
         with open(cache_loc, mode="rb") as f:
             return pickle.load(f)
@@ -405,7 +418,7 @@ def case_service_doc_ids(points: pd.DataFrame, doc_service: pd.Series) -> dict[i
     has the case approved on another doc. So a service's docs other than the approved ones have unknown labels for the
     case, and no negatives are drawn from them. Declined points on the approved docs are left out too (often declined
     only because there's a better one). Shared with sent_spans.thresholds.compute_case_prevalence and
-    audit_comprehensive_negatives so the eval set, the prevalence estimate and the audit all leave out the same docs.
+    audit_negatives so the eval set, the prevalence estimate and the audit all leave out the same docs.
     In production, apply_docbot.run_case skips these docs too (see the TODO there on undoing this policy).
     :param points: all points, before any language/quote filtering, so an approved point on any doc counts
     :param doc_service: service id by doc id, from the documents table (points' own service_id occasionally disagrees
@@ -686,12 +699,34 @@ def assign_splits(sent_span_datasets, doc_datasets, doc_service: pd.Series):
     return sent_span_datasets, doc_datasets
 
 
+def check_audited_docs_in_test(doc_service: pd.Series):
+    """
+    Every doc in the audit ledger should still be in the test split. One that isn't means its service id changed
+    (service re-created, doc moved to another service) or SPLIT_SALT/TEST_FRACTION changed, and its audited label
+    would leak into training.
+    :param doc_service: service id by doc id, from the documents table
+    """
+    ledger = audit_ledger.load()
+    doc_ids = ledger.doc_id.unique()
+    missing = [doc_id for doc_id in doc_ids if doc_id not in doc_service.index]
+    if missing:
+        logger.warning(f"{len(missing)} audited docs are no longer in the documents table: {sorted(missing)}")
+    moved = [
+        doc_id for doc_id in doc_ids if doc_id in doc_service.index and service_split(doc_service[doc_id]) != "test"
+    ]
+    if moved:
+        raise ValueError(
+            f"{len(moved)} audited docs are no longer in the test split: {sorted(moved)}. If their service changed, "
+            f"remove them from {audit_ledger.LEDGER_PATH}; if the split settings changed, revert them"
+        )
+
+
 def run():
     np.random.seed(0)
 
     cases, documents, points = load_clean_dumps()
 
-    versions = pd.read_pickle(here / f"../data/db_dumps/{DB_DUMP_VERSION}/versions.pkl")
+    versions = pd.read_pickle(here / f"../../data/db_dumps/{DB_DUMP_VERSION}/versions.pkl")
 
     # Clean up html, which is necessary for good sentence splitting. This should be done for inference as well.
     documents["text"] = documents.text.apply(utils.preprocess_doc_text)
@@ -703,6 +738,7 @@ def run():
     sent_span_datasets = make_sent_span_datasets(cases, documents, points, pending_not_found, COMPREHENSIVE_THRESHOLD)
     doc_datasets = make_doc_datasets(cases, documents, points, pending_not_found, COMPREHENSIVE_THRESHOLD)
     sent_span_datasets, doc_datasets = assign_splits(sent_span_datasets, doc_datasets, documents.service_id)
+    check_audited_docs_in_test(documents.service_id)
 
     logger.info(f"Saving sentence span classification datasets to {SENT_SPAN_LOC}")
     with open(SENT_SPAN_LOC, "wb") as f:
