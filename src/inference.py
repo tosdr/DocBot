@@ -34,8 +34,8 @@ BASE_MODEL_NAME = "bert-base-uncased"
 # This has to match the upload key specified when training. It will also be used by apply_docbot.py to record whether
 # docbot has already ran docs, so if we train a new model and want to rerun, this should be updated.
 MODEL_VERSION = "v3"
-# The TF-IDF prefilter version (tfidf.py) the production case models were evaluated with. Update alongside
-# MODEL_VERSION: v4 models go with tfidf_v3
+# The TF-IDF prefilter version (tfidf.py) applied in production. Versioned independently of MODEL_VERSION: any
+# prefilter version is compatible with any case model version
 PREFILTER_VERSION = "tfidf_v3"
 
 # The operating point apply_docbot uses from each case's thresholds.json menu (see sent_spans/thresholds.py).

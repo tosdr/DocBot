@@ -50,7 +50,7 @@ class Client:
         method: str,
         is_private: bool,
         desc: str,
-        allow_404: bool = False,
+        allow_codes: tuple[int, ...] = (),
         params: dict | None = None,
         payload: dict | None = None,
     ):
@@ -67,7 +67,7 @@ class Client:
         res = self._request(
             dict(method=method, url=f"{self.endpoint}{path}", params=params, json=payload, headers=headers)
         )
-        if res.status_code < 400 or (allow_404 and res.status_code == 404):
+        if res.status_code < 400 or res.status_code in allow_codes:
             return res
         else:
             err_str = f"Phoenix client error: unable to {desc}:\t{res.status_code}\n\t{self.endpoint}{path}"
@@ -75,13 +75,15 @@ class Client:
                 err_str += f"\n\t{res.text}"
             raise RuntimeError(err_str)
 
-    def get_docs(self) -> list[tuple[int, str]]:
+    def get_docs(self) -> list[tuple[int, str | None]]:
+        """(Doc ID, text version) tuples for every non-deleted doc"""
         res = self._call("/document/v2", "get", False, "get all Doc IDs")
-        return json.loads(res.text)["documents"]
+        # JSON gives [id, text_version] lists; tuples compare equal to docbot record keys and can key the doc cache
+        return [(doc_id, text_version) for doc_id, text_version in json.loads(res.text)["documents"]]
 
     def get_doc(self, doc_id) -> dict | None:
         res = self._call(
-            "/document/v2", "get", False, "GET doc by ID", allow_404=True, params={"id": _assert_int(doc_id)}
+            "/document/v2", "get", False, "GET doc by ID", allow_codes=(404,), params={"id": _assert_int(doc_id)}
         )
         if res.status_code == 200:
             return json.loads(res.text)
@@ -102,11 +104,14 @@ class Client:
                 "get",
                 False,
                 "GET Points for case",
-                # Technically 404 isn't an abnormal state if this was run against a fresh staging env,
-                # but it's unexpected and safer to throw an error
-                allow_404=False,
+                allow_codes=(404,),
                 params={"case_id": _assert_int(case_id), "page": current_page},
             )
+            if res.status_code == 404:
+                if "No Points found" not in res.text:
+                    raise RuntimeError(f"Unexpected 404 from GET Points for case {case_id}: {res.text}")
+                logger.warning(f"No points found for case {case_id}")
+                break
 
             res_parameters = json.loads(res.text)
             points += res_parameters["points"]
@@ -129,7 +134,16 @@ class Client:
         quote_end,
         docbot_version,
         ml_score,
-    ):
+        expected_text_version: str | None,
+        supersedes: list[int] = (),
+    ) -> int | None:
+        """
+        Creates a pending point, retracting the docbot points it `supersedes` in the same transaction. Guarded: pyapi
+        writes nothing and 409s if the doc no longer has `expected_text_version`, if a superseded point isn't a pending
+        docbot point anymore, or if the doc or its service has another live point for the case (docbot's own pending
+        points on other docs aside).
+        :return: the new point's ID, or None after a 409
+        """
         data_dict = {
             "case_id": case_id,
             "user_id": user_id,
@@ -142,10 +156,40 @@ class Client:
             "quote_end": quote_end,
             "docbot_version": docbot_version,
             "ml_score": ml_score,
+            "expected_text_version": expected_text_version,
+            "supersedes": [_assert_int(point_id) for point_id in supersedes],
         }
-        res = self._call("/point/v1", "post", True, "POST new Point", payload=data_dict)
+        res = self._call("/point/v1", "post", True, "POST new Point", allow_codes=(409,), payload=data_dict)
+        if res.status_code == 409:
+            logger.warning(f"Point for case {case_id} on doc {doc_id} not created, it conflicts: {res.text}")
+            return None
         if res.status_code != 201:
             raise RuntimeError(f"Not a 201 when POSTing point, got {res.status_code}")
+        return json.loads(res.text)["id"]
+
+    def retract_docbot(
+        self, user_id, doc_id, point_ids: list[int], point_change: str, expected_text_version: str | None
+    ) -> bool:
+        """
+        Soft-deletes docbot's own pending points on a doc, all or none. pyapi writes nothing and 409s if any is no
+        longer a pending point by `user_id` on the doc, or if the doc no longer has `expected_text_version`.
+        :param point_change: why, kept on the deleted points
+        :return: whether they were retracted
+        """
+        data_dict = {
+            "user_id": user_id,
+            "document_id": _assert_int(doc_id),
+            "point_ids": [_assert_int(point_id) for point_id in point_ids],
+            "point_change": point_change,
+            "expected_text_version": expected_text_version,
+        }
+        res = self._call(
+            "/point/retract_docbot/v1", "post", True, "retract docbot Points", allow_codes=(409,), payload=data_dict
+        )
+        if res.status_code == 409:
+            logger.warning(f"Points {point_ids} on doc {doc_id} not retracted, it conflicts: {res.text}")
+            return False
+        return True
 
     def get_docbot_records(self, case_id, docbot_version) -> set[tuple]:
         res = self._call(
@@ -153,7 +197,7 @@ class Client:
             "get",
             True,
             "GET DocbotRecords",
-            allow_404=True,
+            allow_codes=(404,),
             params={"case_id": _assert_int(case_id), "docbot_version": docbot_version},
         )
         if res.status_code == 404 or len(json.loads(res.text)) == 0:
